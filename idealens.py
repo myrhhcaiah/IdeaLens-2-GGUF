@@ -1,23 +1,21 @@
 """Score a text with IdeaLens 2: did a human or an AI supply the ideas, and the prose?
 
-  python idealens.py import --model mini                              # copy the adapter into your Tinker account
-  python idealens.py score article.txt --model mini                   # score on Tinker
-  python idealens.py score article.txt --model mini --sglang http://127.0.0.1:30000
-  python idealens.py score article.txt --model mini --explain         # also write out the evidence
-  python idealens.py score article.txt --model mini --mode cautious   # flag less
-
-The model answers with two letters, ideas then prose (H human, A AI). We read the probabilities of those
-letters instead of sampling them, and compare each probability with fixed thresholds. IdeaLens 2 labels ideas
-human or AI, and prose human, AI-assisted or AI. IdeaLens 2 Mini flags each one as AI or not, in three modes.
+  python idealens.py score article.txt --model mini --llama-cpp http://127.0.0.1:8080
+  python idealens.py score article.txt --model mini --koboldcpp http://127.0.0.1:5001
+  python idealens.py score article.txt --model mini --explain
+  python idealens.py score article.txt --model mini --mode cautious
 """
 import argparse, json, math, re, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
-MODES = ("catch_more", "default", "cautious")  # IdeaLens 2 Mini only, from the lowest cutoff to the highest
-HEADER = [200001, 200004]  # opens the model's turn as plain text, so it answers without thinking first
+MODES = ("catch_more", "default", "cautious")
+HEADER = [200001, 200004]  # <|message_model|><|content_text|>
 MAX_REPLY = 5600
+STOP_TOKENS = [200006, 200010, 199999]  # <|content_model_end_sampling|>, <|end_message|>, <|endoftext|>
+STOP_STRINGS = ["<|content_model_end_sampling|>", "<|end_message|>", "<|endoftext|>"]
 
 
 def load_config(name):
@@ -29,20 +27,108 @@ def letter_ids(cfg):
     return [[t[k]["H"], t[k]["A"]] for k in ("first", "second")]
 
 
-def renderer(cfg):
-    from tml_renderers.renderers import Inkling2
-    return Inkling2(cfg["thinking_effort"])
+class LocalInkling2Renderer:
+    """Drop-in replacement for tml_renderers.renderers.Inkling2 on Windows (uses HF tokenizers)."""
+
+    ROLE_TOKENS = {"user": 200000, "model": 200001, "system": 200002, "tool": 200003}
+    CONTENT_TEXT = 200004
+    END_MESSAGE = 200010
+
+    def __init__(self, effort, base_model, tokenizer_path=None):
+        from tokenizers import Tokenizer
+        if tokenizer_path is None:
+            from huggingface_hub import hf_hub_download
+            tokenizer_path = hf_hub_download(base_model, "tokenizer.json")
+        tok = Tokenizer.from_file(str(tokenizer_path))
+        # tokenizers >= 1.0 splits builder and runtime APIs; < 1.0 returns a ready tokenizer.
+        self._tok = tok.compile() if hasattr(tok, "compile") else tok
+        self.effort = effort
+        self.tokenizer = SimpleNamespace(
+            decode=lambda ids, skip_special_tokens=False: self._tok.decode(
+                list(ids), skip_special_tokens=skip_special_tokens
+            )
+        )
+
+    def _encode_plain(self, text):
+        # Encode literal "<|...|>" strings as ordinary text, never as control tokens.
+        try:
+            return self._tok.encode(
+                text, add_special_tokens=False, encode_special_tokens=True
+            ).ids
+        except TypeError:
+            pass
+        # tokenizers < 1.0 has no encode_special_tokens flag: fall back to
+        # splitting any literal special-token-looking strings character-wise.
+        parts = re.split(r"(<\|[^|]+\|>)", text)
+        ids = []
+        for p in parts:
+            if not p:
+                continue
+            if p.startswith("<|") and p.endswith("|>") and self._tok.token_to_id(p) is not None:
+                for ch in p:
+                    ids.extend(self._tok.encode(ch, add_special_tokens=False).ids)
+            else:
+                ids.extend(self._tok.encode(p, add_special_tokens=False).ids)
+        return ids
+
+    def render_for_completion(self, messages):
+        # Match chat_template.jinja: any leading system messages come first; the
+        # thinking-effort system block is inserted just before the first non-system
+        # message (or at the end if all messages are system messages).
+        eff = "0" if self.effort == 0 or self.effort == 0.0 else str(self.effort)
+        effort_block = [
+            self.ROLE_TOKENS["system"],
+            self.CONTENT_TEXT,
+            *self._encode_plain(f"Thinking effort level: {eff}"),
+            self.END_MESSAGE,
+        ]
+        tokens = []
+        effort_emitted = False
+        for m in messages:
+            kind = m.author.kind.value if hasattr(m.author.kind, "value") else str(m.author.kind).lower()
+            if not effort_emitted and kind != "system":
+                tokens.extend(effort_block)
+                effort_emitted = True
+            role = self.ROLE_TOKENS[kind]
+            text = m.content.text if hasattr(m.content, "text") else str(m.content)
+            tokens.extend([role, self.CONTENT_TEXT, *self._encode_plain(text), self.END_MESSAGE])
+        if not effort_emitted:
+            tokens.extend(effort_block)
+        return [SimpleNamespace(span=SimpleNamespace(tokens=tokens))], None
+
+    def stop(self):
+        return list(STOP_TOKENS)
+
+
+def renderer(cfg, tokenizer_path=None):
+    if tokenizer_path is None:
+        try:
+            from tml_renderers.renderers import Inkling2
+            return Inkling2(cfg["thinking_effort"])
+        except ImportError:
+            pass
+    return LocalInkling2Renderer(cfg["thinking_effort"], cfg["base_model"], tokenizer_path)
+
+
+def _make_messages(system_text, user_text):
+    try:
+        from tml_renderers import chat
+        return [
+            chat.Message(chat.Text(system_text), chat.Author(chat.AuthorKind.System)),
+            chat.Message(chat.Text(user_text), chat.Author(chat.AuthorKind.User)),
+        ]
+    except ImportError:
+        return [
+            SimpleNamespace(author=SimpleNamespace(kind="system"), content=SimpleNamespace(text=system_text)),
+            SimpleNamespace(author=SimpleNamespace(kind="user"), content=SimpleNamespace(text=user_text)),
+        ]
 
 
 def prompt_ids(cfg, text, r=None):
     """Token ids of the prompt the model was trained on."""
-    from tml_renderers import chat
     if not text.strip():
         raise ValueError("The document is empty.")
-    messages = [
-        chat.Message(chat.Text(cfg["system"]), chat.Author(chat.AuthorKind.System)),
-        chat.Message(chat.Text(cfg["user_template"].replace("{doc}", text)), chat.Author(chat.AuthorKind.User)),
-    ]
+    messages = _make_messages(cfg["system"], cfg["user_template"].replace("{doc}", text))
     spans, _ = (r or renderer(cfg)).render_for_completion(messages)
     ids = [i for s in spans for i in s.span.tokens] + HEADER
     if len(ids) + MAX_REPLY >= cfg["max_tokens"]:
@@ -63,14 +149,12 @@ def combine(first, second_if_h, second_if_a):
 
 
 def thresholds(cfg, axis, words):
-    """The thresholds for a text of this length, from the lowest label to the highest. Short texts need higher scores."""
     short, long = cfg["threshold_words"]["short"], cfg["threshold_words"]["long"]
     w = min(1.0, max(0.0, (long - words) / (long - short)))
     return {label: round(w * t["short"] + (1 - w) * t["long"], 6) for label, t in cfg["thresholds"][axis].items()}
 
 
 def labels(scores, cfg, words):
-    """The label is the highest one whose threshold the score reaches."""
     out = {}
     for axis, p in scores.items():
         lines = thresholds(cfg, axis, words)
@@ -87,8 +171,7 @@ def flags(scores, cfg, mode="default"):
 
 
 def parse_explanation(reply, text):
-    """Split a reply into its two sections and check that every quote really appears in the text."""
-    reply = re.sub(r"(?:<\|\w+\|>\s*)+\Z", "", reply).strip()  # closing control tokens
+    reply = re.sub(r"(?:<\|\w+\|>\s*)+\Z", "", reply).strip()
     sections, parts = {}, re.split(r"(?m)^(IDEAS|PROSE)[ \t]*:?[ \t]*$", reply)
     for name, body in zip(parts[1::2], parts[2::2]):
         decisive = re.search(r"(?ms)^DECISIVE:[ \t]*(.*)\Z", body)
@@ -99,8 +182,6 @@ def parse_explanation(reply, text):
 
 
 class Tinker:
-    """Runs on Tinker, where the thresholds were set."""
-
     def __init__(self, cfg, path):
         import tinker
         self.t, self.cfg = tinker, cfg
@@ -120,7 +201,7 @@ class Tinker:
 
     def letters(self, prompt):
         a, b = (f.result().target_prompt_logprobs.to_torch()[-2:].tolist() for f in [self._branch(prompt, i) for i in (0, 1)])
-        first = [(x + y) / 2 for x, y in zip(a[0], b[0])]  # the same quantity, computed twice
+        first = [(x + y) / 2 for x, y in zip(a[0], b[0])]
         return first, a[1], b[1]
 
     def reply(self, prompt, stop):
@@ -130,8 +211,6 @@ class Tinker:
 
 
 class SGLang:
-    """Runs on your own SGLang server, started with the adapter loaded under the name `idealens`."""
-
     def __init__(self, cfg, url, lora="idealens"):
         self.cfg, self.url, self.lora = cfg, url.rstrip("/"), lora
 
@@ -157,9 +236,187 @@ class SGLang:
         return list(self._post(prompt, {"temperature": 0, "max_new_tokens": MAX_REPLY, "stop_token_ids": stop})["output_ids"])
 
 
+class LlamaServer:
+    """Runs on llama.cpp's llama-server (Windows/Linux CUDA), started with --lora <adapter>.gguf."""
+
+    def __init__(self, cfg, url, n_probs=128):
+        self.cfg, self.url, self.n_probs = cfg, url.rstrip("/"), n_probs
+
+    def _post(self, payload):
+        import requests
+        r = requests.post(self.url + "/completion", timeout=600, json=payload)
+        r.raise_for_status()
+        return r.json()
+
+    def _next(self, ids, wanted):
+        resp = self._post({
+            "prompt": ids,
+            "n_predict": 1,
+            "temperature": 0.0,
+            "top_k": 0,
+            "top_p": 1.0,
+            "min_p": 0.0,
+            "repeat_penalty": 1.0,
+            "n_probs": self.n_probs,
+            "cache_prompt": True,
+        })
+        probs = resp["completion_probabilities"][0]["top_logprobs"]
+        got = {int(e["id"]): float(e["logprob"]) for e in probs if "id" in e}
+        floor_lp = min((float(e["logprob"]) for e in probs), default=-50.0) - 20.0
+        if not any(w in got for w in wanted):
+            raise RuntimeError(f"Neither target token {wanted} appeared in llama-server top {self.n_probs} logprobs.")
+        return [got.get(w, floor_lp) for w in wanted]
+
+    def letters(self, prompt):
+        first, second = letter_ids(self.cfg)
+        # Run sequentially so cache_prompt=True reuses the full document KV prefix on branches 2 & 3
+        return (
+            self._next(prompt, first),
+            self._next(prompt + [first[0]], second),
+            self._next(prompt + [first[1]], second),
+        )
+
+    def reply(self, prompt, stop):
+        resp = self._post({
+            "prompt": prompt,
+            "n_predict": MAX_REPLY,
+            "temperature": 0.0,
+            "top_k": 0,
+            "top_p": 1.0,
+            "min_p": 0.0,
+            "repeat_penalty": 1.0,
+            "stop": STOP_STRINGS,
+            "return_tokens": True,
+            "cache_prompt": True,
+        })
+        if "tokens" in resp:
+            return list(resp["tokens"])
+        return resp["content"]
+
+
+class KoboldCpp:
+    """Runs on KoboldCpp (1.125+ / 1.127.1+) started with --lora <adapter>.gguf.
+
+    Caveat: KoboldCpp only accepts string prompts and caps logprobs at top 10 raw logits.
+    """
+
+    def __init__(self, cfg, url, renderer_obj):
+        self.cfg, self.url, self.renderer = cfg, url.rstrip("/"), renderer_obj
+
+    def _post(self, path, payload):
+        import requests
+        r = requests.post(self.url + path, timeout=600, json=payload)
+        r.raise_for_status()
+        return r.json()
+
+    def _get(self, path):
+        import requests
+        r = requests.get(self.url + path, timeout=600)
+        r.raise_for_status()
+        return r.json()
+
+    def _prompt_str(self, ids):
+        text = self.renderer.tokenizer.decode(ids, skip_special_tokens=False)
+        got_ids = self._post("/api/extra/tokenize", {"prompt": text}).get("ids")
+        if got_ids is not None and list(got_ids) != list(ids):
+            raise RuntimeError(
+                "KoboldCpp tokenized the prompt string differently from Inkling 2's expected token IDs "
+                f"(len {len(got_ids)} vs {len(ids)}). Use --llama-cpp for exact token-ID prompts."
+            )
+        return text
+
+    @staticmethod
+    def _extract_top_logprobs(data) -> dict[str, float]:
+        # Handle KoboldCpp's /api/v1/generate logprobs or /api/extra/last_logprobs formats
+        if isinstance(data, dict) and "logprobs" in data:
+            data = data["logprobs"]
+        if isinstance(data, dict) and isinstance(data.get("content"), list) and data["content"]:
+            top = data["content"][0].get("top_logprobs", [])
+            return {str(e["token"]): float(e["logprob"]) for e in top if "token" in e and "logprob" in e}
+        if isinstance(data, dict) and isinstance(data.get("top_logprobs"), list) and data["top_logprobs"]:
+            first = data["top_logprobs"][0]
+            if isinstance(first, dict):
+                return {str(k): float(v) for k, v in first.items()}
+            if isinstance(first, list):
+                return {str(e["token"]): float(e["logprob"]) for e in first if "token" in e and "logprob" in e}
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            if "top_logprobs" in data[0]:
+                return {str(e["token"]): float(e["logprob"]) for e in data[0]["top_logprobs"]}
+        raise RuntimeError(f"Unrecognized KoboldCpp logprobs structure: {str(data)[:300]}")
+
+    def _next(self, ids, wanted_strs):
+        prompt_str = self._prompt_str(ids)
+        resp = self._post("/api/v1/generate", {
+            "prompt": prompt_str,
+            "max_context_length": self.cfg["max_tokens"],
+            "max_length": 1,
+            "temperature": 0.0,
+            "top_k": 0,
+            "top_p": 1.0,
+            "min_p": 0.0,
+            "typical": 1.0,
+            "tfs": 1.0,
+            "rep_pen": 1.0,
+            "presence_penalty": 0.0,
+            "dry_multiplier": 0.0,
+            "nsigma": 0.0,
+            "smoothing_factor": 0.0,
+            "sampler_order": [6, 0, 1, 3, 4, 2, 5],
+            "use_default_badwordsids": False,
+            "bypass_eos": True,
+            "render_special": True,
+            "logprobs": True,
+            "quiet": True,
+        })
+        lp_data = resp["results"][0].get("logprobs")
+        if not lp_data:
+            lp_data = self._get("/api/extra/last_logprobs")
+        got = self._extract_top_logprobs(lp_data)
+        if not any(s in got for s in wanted_strs):
+            raise RuntimeError(
+                f"Neither {wanted_strs} appeared in KoboldCpp's top-10 logprobs: {list(got.keys())}"
+            )
+        min_lp = min(got.values())
+        if any(s not in got for s in wanted_strs):
+            print(
+                f"Warning: {[s for s in wanted_strs if s not in got]} fell outside KoboldCpp's top-10 logprob cap; "
+                f"bounding with tail <= {min_lp:.3f}.",
+                file=sys.stderr,
+            )
+        return [got.get(s, min_lp - 1e-6) for s in wanted_strs]
+
+    def letters(self, prompt):
+        first, _ = letter_ids(self.cfg)
+        # Sequential because /api/extra/last_logprobs is global per server and FastForward reuses prefix
+        return (
+            self._next(prompt, ["H", "A"]),
+            self._next(prompt + [first[0]], [" H", " A"]),
+            self._next(prompt + [first[1]], [" H", " A"]),
+        )
+
+    def reply(self, prompt, stop):
+        resp = self._post("/api/v1/generate", {
+            "prompt": self._prompt_str(prompt),
+            "max_context_length": self.cfg["max_tokens"],
+            "max_length": MAX_REPLY,
+            "temperature": 0.0,
+            "top_k": 0,
+            "top_p": 1.0,
+            "min_p": 0.0,
+            "rep_pen": 1.0,
+            "stop_sequence": STOP_STRINGS,
+            "trim_stop": True,
+            "use_default_badwordsids": False,
+            "render_special": True,
+            "quiet": True,
+        })
+        return resp["results"][0]["text"]
+
+
 class Detector:
-    def __init__(self, cfg, backend):
-        self.cfg, self.backend, self.renderer = cfg, backend, renderer(cfg)
+    def __init__(self, cfg, backend, renderer_obj=None):
+        self.cfg, self.backend = cfg, backend
+        self.renderer = renderer_obj or renderer(cfg)
 
     def score(self, text, mode=None):
         if mode and "thresholds" in self.cfg:
@@ -168,9 +425,9 @@ class Detector:
         return labels(scores, self.cfg, len(text.split())) if "thresholds" in self.cfg else flags(scores, self.cfg, mode or "default")
 
     def explain(self, text):
-        """The model picks its own letters here, so they can differ from the scores. Use the scores for decisions."""
-        tokens = self.backend.reply(prompt_ids(self.cfg, text, self.renderer), list(self.renderer.stop()))
-        return parse_explanation(self.renderer.tokenizer.decode(tokens), text)
+        out = self.backend.reply(prompt_ids(self.cfg, text, self.renderer), list(self.renderer.stop()))
+        reply_text = out if isinstance(out, str) else self.renderer.tokenizer.decode(out)
+        return parse_explanation(reply_text, text)
 
 
 def saved_path(name):
@@ -178,7 +435,6 @@ def saved_path(name):
 
 
 def import_adapter(cfg, folder=None, base_model=None, ttl=None):
-    """Hugging Face adapter -> your Tinker account. Returns the path of a sampler you can score with."""
     import tinker
     from huggingface_hub import snapshot_download
     folder = Path(folder or snapshot_download(cfg["adapter"], allow_patterns=["adapter_*"]))
@@ -192,12 +448,12 @@ def import_adapter(cfg, folder=None, base_model=None, ttl=None):
     service = tinker.ServiceClient()
     status = "errored"
     try:
-        client = service.create_training_client_from_state(weights)  # no training step is taken
+        client = service.create_training_client_from_state(weights)
         path = client.save_weights_for_sampler(f"idealens-{cfg['name']}", ttl_seconds=ttl).result().path
         status = "success"
     finally:
         service.close(status).result()
-        rest.delete_checkpoint_from_tinker_path(weights).result()  # the upload copy; the sampler is what you keep
+        rest.delete_checkpoint_from_tinker_path(weights).result()
     return path
 
 
@@ -211,9 +467,12 @@ def main():
     sc = sub.add_parser("score", help="score a UTF-8 text file ('-' reads standard input)")
     sc.add_argument("file")
     where = sc.add_mutually_exclusive_group()
-    where.add_argument("--sglang", metavar="URL", help="score on your own SGLang server")
-    where.add_argument("--tinker", metavar="PATH", help="sampler path on Tinker (default: the one saved by import)")
-    sc.add_argument("--mode", choices=MODES, help="Mini only: how high a score must be to count as AI (see the README)")
+    where.add_argument("--sglang", metavar="URL", help="score on an SGLang server")
+    where.add_argument("--llama-cpp", metavar="URL", help="score on llama-server (recommended on Windows)")
+    where.add_argument("--koboldcpp", metavar="URL", help="score on KoboldCpp")
+    where.add_argument("--tinker", metavar="PATH", help="sampler path on Tinker")
+    sc.add_argument("--tokenizer", help="local tokenizer.json path (otherwise downloaded from HF)")
+    sc.add_argument("--mode", choices=MODES, help="Mini only: catch_more, default, or cautious")
     sc.add_argument("--explain", action="store_true", help="also generate the evidence behind the call")
     for p in (imp, sc):
         p.add_argument("--model", choices=("mini", "small"), default="mini")
@@ -227,13 +486,18 @@ def main():
     if a.mode and "thresholds" in cfg:
         sys.exit("--mode is only for IdeaLens 2 Mini. IdeaLens 2 gives labels instead.")
     text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8")
+    r = renderer(cfg, a.tokenizer)
     if a.sglang:
         backend = SGLang(cfg, a.sglang)
+    elif a.llama_cpp:
+        backend = LlamaServer(cfg, a.llama_cpp)
+    elif a.koboldcpp:
+        backend = KoboldCpp(cfg, a.koboldcpp, r)
     else:
         if not a.tinker and not saved_path(a.model).exists():
-            sys.exit(f"Run `python idealens.py import --model {a.model}` first, or pass --tinker or --sglang.")
+            sys.exit(f"Run `python idealens.py import --model {a.model}` first, or pass --llama-cpp / --koboldcpp / --tinker / --sglang.")
         backend = Tinker(cfg, a.tinker or json.loads(saved_path(a.model).read_text())["sampler"])
-    d = Detector(cfg, backend)
+    d = Detector(cfg, backend, r)
     out = d.score(text, a.mode)
     if a.explain:
         out["explanation"] = d.explain(text)
