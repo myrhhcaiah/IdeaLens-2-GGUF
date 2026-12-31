@@ -125,6 +125,8 @@ def convert(folder: Path, outfile: Path, base_gguf: Path | None, arch: str, outt
         w3_a = experts[(bid, "w3", "lora_A")]  # [1, r, n_in]
         w1_b = experts[(bid, "w1", "lora_B")]  # [E, I, r]
         w3_b = experts[(bid, "w3", "lora_B")]  # [E, I, r]
+        w2_a = experts[(bid, "w2", "lora_A")]  # [E, r, I]
+        w2_b = experts[(bid, "w2", "lora_B")]  # [1, n_out, r]
         if w1_a.shape != (1, r, w1_a.shape[-1]) or w3_a.shape != w1_a.shape:
             raise ValueError(f"Layer {bid}: unexpected w1/w3 lora_A shapes {tuple(w1_a.shape)} / {tuple(w3_a.shape)}")
         if not torch.allclose(w1_a, w3_a, atol=1e-6):
@@ -142,8 +144,6 @@ def convert(folder: Path, outfile: Path, base_gguf: Path | None, arch: str, outt
         emitted.append((f"blk.{bid}.ffn_gate_up_exps.weight.lora_a", to_numpy(gate_up_a, outtype)))
         emitted.append((f"blk.{bid}.ffn_gate_up_exps.weight.lora_b", to_numpy(gate_up_b, outtype)))
 
-        w2_a = experts[(bid, "w2", "lora_A")]  # [E, r, I]
-        w2_b = experts[(bid, "w2", "lora_B")]  # [1, n_out, r]
         down_b = w2_b.expand(n_experts, -1, -1) if w2_b.shape[0] == 1 else w2_b
         emitted.append((f"blk.{bid}.ffn_down_exps.weight.lora_a", to_numpy(w2_a, outtype)))
         emitted.append((f"blk.{bid}.ffn_down_exps.weight.lora_b", to_numpy(down_b, outtype)))
