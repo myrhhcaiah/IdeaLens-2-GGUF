@@ -12,16 +12,16 @@ Files needed for Mini:
   - [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)
   - [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
     - unsloth: use `Mainline_Support/*.gguf_file`, rename to `.gguf`. root unsloth quants = wrong loop layout for mainline llama.cpp
-  - save as `Inkling-2-Mini-UD-Q8_K_XL.gguf`
+  - save to this folder
 - `llama-server.exe` via [ggml-org/llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases)
 
 To run this, you'll want to start llama-server:
 
 ```powershell
-llama-server.exe -m Inkling-2-Mini-UD-Q8_K_XL.gguf --lora idealens-mini-f16.gguf --device CUDA1 -ngl 999 -c 16384 -np 1 --port 8099
+llama-server.exe -m Inkling-2-Mini-[???].gguf --lora idealens-mini-f16.gguf --device CUDA0 -ngl 999 -c 16384 -np 1 --port 8099
 ```
 
-Then, run `idealens.py` against to to score your document:
+Then, run `idealens.py` against your document:
 
 ```powershell
 python idealens.py score article.txt --model mini --llama-cpp http://127.0.0.1:8099
