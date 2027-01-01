@@ -3,7 +3,7 @@ IdeaLens2 is an LLM text detector that assesses the ideas in the text and the wr
 
 This repo rewrites the idealens.py runner to work with llama-server/gguf instead of SGLang. This unlocks native Windows support (i.e. without WSL) and Ampere cards.
 
-Tested with IdeaLens-2-Mini-GGUF and a Q8 Inkling-2.
+Tested with IdeaLens-2-Mini-GGUF and a Q8 Inkling-2. For 24gb cards, a Q4 should allow for 32k context and decent speed.
 
 Files needed for Mini:
 
