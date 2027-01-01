@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IdeaLens 2</title>
+  <link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%232f6feb'/%3E%3Ccircle cx='16' cy='16' r='5' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">IdeaLens 2 <span class="brand-sub">Mini</span></div>
+    <div class="topbar-right">
+      <div id="server-status" class="status status-checking" role="status" title="Checking model server">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="server-status-text">Checking model...</span>
+      </div>
+      <button id="btn-retry-server" class="btn btn-small hidden" type="button">Retry</button>
+      <label id="mode-wrap" class="mode-wrap hidden" for="mode-select">
+        <span class="mode-label">Mode</span>
+        <select id="mode-select">
+          <option value="catch_more">catch_more</option>
+          <option value="default" selected>default</option>
+          <option value="cautious">cautious</option>
+        </select>
+      </label>
+      <button id="btn-new-text" class="btn btn-small hidden" type="button">New text</button>
+      <button id="btn-edit-text" class="btn btn-small hidden" type="button">Edit text</button>
+      <button id="btn-back-result" class="btn btn-small hidden" type="button">Back to result</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="input-view" class="view">
+      <div class="input-header">
+        <h1>Is this text human or AI?</h1>
+        <p class="subtitle">Scores <strong>ideas</strong> and <strong>prose</strong> separately with IdeaLens 2 Mini.</p>
+      </div>
+
+      <textarea id="text-input" placeholder="Paste or type text here..." spellcheck="false" autofocus></textarea>
+
+      <div class="input-footer">
+        <div class="input-meta">
+          <span id="word-count">0 words</span>
+          <span id="char-count">0 characters</span>
+          <span id="context-note" class="muted"></span>
+        </div>
+        <div class="input-actions">
+          <label class="checkbox-label">
+            <input type="checkbox" id="explain-checkbox" checked>
+            Include explanation
+          </label>
+          <button id="btn-clear" class="btn" type="button">Clear</button>
+          <button id="btn-score" class="btn btn-primary" type="button">Score</button>
+        </div>
+      </div>
+      <p class="hint">Press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to submit. Plain Enter adds a new line.</p>
+      <div id="input-error" class="error-box hidden" role="alert"></div>
+    </section>
+
+    <section id="result-view" class="view hidden">
+      <div id="score-cards" class="score-cards hidden">
+        <article class="score-card" id="card-ideas">
+          <div class="score-card-head">
+            <div>
+              <div class="axis-name">Ideas</div>
+              <div class="axis-desc">Premise, claims, examples, organization</div>
+            </div>
+            <span id="ideas-verdict" class="verdict">-</span>
+          </div>
+          <div class="score-big"><span id="ideas-pct">-</span><span class="pct-suffix">% AI</span></div>
+          <div class="score-detail"><span id="ideas-prob"></span></div>
+          <div class="flag-badges" id="ideas-flags" aria-label="Ideas decisions by mode"></div>
+        </article>
+
+        <article class="score-card" id="card-prose">
+          <div class="score-card-head">
+            <div>
+              <div class="axis-name">Prose</div>
+              <div class="axis-desc">Wording, sentence forms, rhythm, phrasing</div>
+            </div>
+            <span id="prose-verdict" class="verdict">-</span>
+          </div>
+          <div class="score-big"><span id="prose-pct">-</span><span class="pct-suffix">% AI</span></div>
+          <div class="score-detail"><span id="prose-prob"></span></div>
+          <div class="flag-badges" id="prose-flags" aria-label="Prose decisions by mode"></div>
+        </article>
+      </div>
+
+      <div id="result-meta" class="result-meta hidden">
+        <span id="timing-line" class="timing-line"></span>
+        <span id="result-text-meta" class="muted"></span>
+      </div>
+
+      <div id="progress-panel" class="progress-panel hidden" role="status" aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <div class="progress-text">
+          <span id="progress-stage">Scoring...</span>
+          <span id="progress-elapsed" class="muted">0.0s</span>
+        </div>
+      </div>
+
+      <div id="result-error" class="error-box hidden" role="alert">
+        <span id="result-error-text"></span>
+        <button id="btn-retry-score" class="btn btn-small" type="button">Try again</button>
+      </div>
+
+      <div id="explain-prompt" class="explain-prompt hidden">
+        <span id="explain-prompt-text">Explanation was not generated for this text.</span>
+        <button id="btn-generate-explain" class="btn btn-primary btn-small" type="button">Generate explanation</button>
+      </div>
+
+      <div id="result-tabs-wrap" class="result-tabs-wrap hidden">
+        <div class="tabs" role="tablist" aria-label="Result views">
+          <button id="tab-btn-annotated" class="tab-btn" data-tab="annotated" role="tab" aria-selected="true" aria-controls="panel-annotated" type="button">Annotated</button>
+          <button id="tab-btn-raw" class="tab-btn" data-tab="raw" role="tab" aria-selected="false" aria-controls="panel-raw" type="button">Raw results</button>
+          <button id="tab-btn-plain" class="tab-btn" data-tab="plain" role="tab" aria-selected="false" aria-controls="panel-plain" type="button">Plain text</button>
+        </div>
+
+        <div id="panel-annotated" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-annotated">
+          <div id="annotated-controls" class="annotated-controls hidden">
+            <div class="legend" aria-label="Highlight legend">
+              <span class="muted">Highlight:</span>
+              <label class="legend-item">
+                <input type="checkbox" id="toggle-ideas" checked>
+                <span class="legend-swatch swatch-ideas" aria-hidden="true"></span> Ideas
+              </label>
+              <label class="legend-item">
+                <input type="checkbox" id="toggle-prose" checked>
+                <span class="legend-swatch swatch-prose" aria-hidden="true"></span> Prose
+              </label>
+            </div>
+            <p class="muted note">Highlights come from the model's explanation. Probabilities are from exact H/A token scores.</p>
+          </div>
+          <div id="annotated-empty" class="placeholder">Run an explanation to see which parts of the text look like AI ideas or AI prose.</div>
+          <div id="annotated-layout" class="annotated-layout hidden">
+            <div class="annotated-text-wrap">
+              <div id="annotated-text" class="annotated-text"></div>
+            </div>
+            <aside class="evidence-column" aria-label="Evidence">
+              <div id="evidence-ideas" class="evidence-section"></div>
+              <div id="evidence-prose" class="evidence-section"></div>
+            </aside>
+          </div>
+        </div>
+
+        <div id="panel-raw" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-raw">
+          <pre id="raw-json" class="code-block"></pre>
+        </div>
+
+        <div id="panel-plain" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-plain">
+          <pre id="plain-text" class="plain-block"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="live-region" class="sr-only" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

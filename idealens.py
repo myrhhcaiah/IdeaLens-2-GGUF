@@ -170,14 +170,43 @@ def flags(scores, cfg, mode="default"):
     return out
 
 
+def _parse_explanation_items(body):
+    """Parse numbered evidence items (label, strength, title, quotes, why) from a section."""
+    main = re.split(r"(?ms)^[ \t]*DECISIVE:", body, maxsplit=1)[0]
+    headers = list(re.finditer(r"(?m)^[ \t]*\d+[.)][ \t]+(.*)$", main))
+    items = []
+    for i, m in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(main)
+        block = main[m.end():end]
+        header = m.group(1).strip()
+        hm = re.match(r"(?i)^(ai|human)\b(?:[ \t]*\(([^)]*)\))?[ \t]*[-:]?[ \t]*(.*)$", header)
+        if hm:
+            label, strength, title = hm.group(1).lower(), (hm.group(2) or "").strip().lower(), hm.group(3).strip()
+        else:
+            label, strength, title = "", "", header
+        quotes = re.findall(r'(?im)^[ \t]*QUOTE:[ \t]*"(.+)"[ \t]*$', block)
+        why = re.search(r"(?ims)^[ \t]*WHY:[ \t]*(.*)\Z", block)
+        items.append({
+            "label": label,
+            "strength": strength,
+            "title": title,
+            "quotes": quotes,
+            "why": why.group(1).strip() if why else "",
+        })
+    return items
+
+
 def parse_explanation(reply, text):
     reply = re.sub(r"(?:<\|\w+\|>\s*)+\Z", "", reply).strip()
     sections, parts = {}, re.split(r"(?m)^(IDEAS|PROSE)[ \t]*:?[ \t]*$", reply)
     for name, body in zip(parts[1::2], parts[2::2]):
         decisive = re.search(r"(?ms)^DECISIVE:[ \t]*(.*)\Z", body)
         quotes = re.findall(r'(?m)^QUOTE:[ \t]*"(.+)"[ \t]*$', body)
-        sections[name.lower()] = {"decisive": decisive.group(1).strip() if decisive else "",
-                                  "quotes": [{"text": q, "in_document": q in text} for q in quotes]}
+        sections[name.lower()] = {
+            "decisive": decisive.group(1).strip() if decisive else "",
+            "quotes": [{"text": q, "in_document": q in text} for q in quotes],
+            "items": _parse_explanation_items(body),
+        }
     return {"text": reply, "sections": sections}
 
 

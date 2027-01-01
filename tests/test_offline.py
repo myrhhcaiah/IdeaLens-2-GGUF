@@ -64,6 +64,37 @@ def test_explanation_parsing():
     assert s["ideas"]["decisive"] == "One." and s["prose"]["decisive"] == "Two."
 
 
+def test_explanation_items_are_parsed():
+    reply = (
+        'A A\nIDEAS\n'
+        '1. ai (medium) A generic claim.\n'
+        'QUOTE: "red thread"\n'
+        'QUOTE: "not in the text"\n'
+        'WHY: It is a stock phrase.\n'
+        '2. human (low) A small detail.\n'
+        'WHY: Details are specific.\n'
+        'DECISIVE: Mostly generic.\n'
+        'PROSE\n'
+        '1. human (high) Plain wording.\n'
+        'QUOTE: "walked to school"\n'
+        'WHY: Simple sentence.\n'
+        'DECISIVE: Plain.'
+    )
+    s = il.parse_explanation(reply, TEXT)["sections"]
+    assert len(s["ideas"]["items"]) == 2
+    first = s["ideas"]["items"][0]
+    assert first["label"] == "ai" and first["strength"] == "medium"
+    assert first["title"] == "A generic claim."
+    assert first["quotes"] == ["red thread", "not in the text"]
+    assert first["why"] == "It is a stock phrase."
+    second = s["ideas"]["items"][1]
+    assert second["label"] == "human" and second["title"] == "A small detail."
+    assert second["quotes"] == [] and second["why"] == "Details are specific."
+    prose = s["prose"]["items"]
+    assert len(prose) == 1 and prose[0]["label"] == "human" and prose[0]["strength"] == "high"
+    assert s["ideas"]["decisive"] == "Mostly generic."
+
+
 def test_the_mode_decides_the_call():
     cfg = il.load_config("mini")
     got = {m: il.flags({"ideas": .9, "prose": .82}, cfg, m) for m in il.MODES}
